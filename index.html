@@ -1,32 +1,93 @@
-<!doctype html>
-<html lang="ku" dir="rtl">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>hzr-geoseer</title>
-  <style>
-    body {
-      margin: 0;
-      font-family: system-ui, -apple-system, sans-serif;
-      background: #0b1118;
-      color: #eef4fa;
-      padding: 20px;
+import asyncio
+import os
+import re
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, FSInputFile
+import aiohttp
+import yt_dlp
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv("BOT_TOKEN")
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+
+URL_PATTERN = re.compile(r"https?://\S+")
+
+async def download_tiktok_no_watermark(url: str, out_path: str) -> bool:
+    api_url = "https://www.tikwm.com/api/"
+    async with aiohttp.ClientSession() as session:
+        async with session.post(api_url, data={"url": url, "hd": 1}) as resp:
+            if resp.status != 200:
+                return False
+            data = await resp.json()
+            video_url = (data.get("data") or {}).get("play")
+            if not video_url:
+                return False
+            async with session.get(video_url) as v_resp:
+                if v_resp.status != 200:
+                    return False
+                with open(out_path, "wb") as f:
+                    f.write(await v_resp.read())
+                return True
+
+def download_with_ytdlp(url: str, out_tmpl: str) -> str | None:
+    ydl_opts = {
+        "outtmpl": out_tmpl,
+        "format": "mp4/best",
+        "noplaylist": True,
+        "quiet": True,
     }
-    .box {
-      max-width: 680px;
-      margin: 0 auto;
-      background: #131c27;
-      border-radius: 16px;
-      padding: 20px;
-    }
-    h1 { margin: 0 0 8px; font-size: 22px; }
-    p { margin: 0; color: #b8c7d9; line-height: 1.6; }
-  </style>
-</head>
-<body>
-  <div class="box">
-    <h1>hzr-geoseer</h1>
-    <p>سایتێ من ل سەر GitHub Pages ب سەرکەفتی چالاک بوو.</p>
-  </div>
-</body>
-</html>
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        return ydl.prepare_filename(info)
+
+@dp.message(F.text.startswith("/start"))
+async def start_cmd(message: Message):
+    await message.answer(
+        "سلاف! لینکێ ڤیدیۆیێ (تیک تۆک، ئینستاگرام، یان سناپ) لێرە فرێکە دا بێ لۆگۆ بۆ تە بینم."
+    )
+
+@dp.message(F.text)
+async def handle_link(message: Message):
+    match = URL_PATTERN.search(message.text or "")
+    if not match:
+        return
+
+    url = match.group(0)
+    status_msg = await message.answer("لێکۆلین و داگرتن دەستپێکر...")
+    temp_file = f"temp_{message.from_user.id}_{message.message_id}.mp4"
+
+    try:
+        saved_path = None
+        if "tiktok.com" in url or "vm.tiktok.com" in url:
+            ok = await download_tiktok_no_watermark(url, temp_file)
+            if ok:
+                saved_path = temp_file
+
+        if not saved_path:
+            saved_path = await asyncio.to_thread(
+                download_with_ytdlp, url, f"temp_{message.from_user.id}_{message.message_id}.%(ext)s"
+            )
+
+        if saved_path and os.path.exists(saved_path):
+            await message.answer_video(FSInputFile(saved_path))
+        else:
+            await message.answer("نەشیا ڤیدیۆ بهێتە داگرتن؛ ڕەنگە لینک گرتی بیت یان پلاتفۆرم ڕێک نەدەت.")
+    except Exception:
+        await message.answer("خەلەتیەک د کاتی داگرتنێ دا چێبوو.")
+    finally:
+        await status_msg.delete()
+        for fname in os.listdir("."):
+            if fname.startswith(f"temp_{message.from_user.id}_{message.message_id}"):
+                try:
+                    os.remove(fname)
+                except OSError:
+                    pass
+
+async def main():
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
